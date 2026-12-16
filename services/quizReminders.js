@@ -27,7 +27,7 @@ const QUIZ = {
     site:     process.env.QUIZ_SITE_STR || 'https://www.lignaggio.it/quiz-strega/',
     minPrice: '1,59 €',
     guide:    'il tuo dossier di Strega',
-    inside:   '5 pagine scritte per il tuo archetipo: codice di lignaggio, dono, ombra, ferita, compito dell’anima e attivazione della forza.',
+    inside:   '4–5 pagine scritte per il tuo archetipo: codice di lignaggio, dono, ombra, ferita, compito dell’anima e attivazione della forza.',
     accent:   '#b04fd6',
   },
 };

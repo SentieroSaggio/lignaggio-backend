@@ -295,6 +295,7 @@ app.post(
         dispatchKeitaroSale(paymentIntent);
         settleQuizLead(paymentIntent);
         rememberQuizPaymentIntent(paymentIntent);
+        queuePurchasePdf(paymentIntent);
 
         // ── New compatibility quiz: mark result as paid, persist to DB ──────────
         const calculationId = metadata.calculation_id;
@@ -1500,9 +1501,13 @@ async function runFullConsultation(calculationId) {
       stored.result.consultation = parsed;
 
       // Auto-send full consultation by email (fire-and-forget)
-      sendConsultationEmail(calculationId, parsed, stored._partnerData).catch(function (err) {
-        console.error('[email] sendConsultationEmail error for:', calculationId, err.message);
-      });
+      if (pdfQueue && pdfQueue.hasCouple(calculationId)) {
+        flushPdfQueue();
+      } else {
+        sendConsultationEmail(calculationId, parsed, stored._partnerData).catch(function (err) {
+          console.error('[email] sendConsultationEmail error for:', calculationId, err.message);
+        });
+      }
 
       // Seven days of exercises, one per day, from the reading just written.
       try { enrolBuyerInRitual(calculationId, parsed); }
@@ -1971,6 +1976,7 @@ app.post('/api/confirm-payment', async (req, res) => {
       markResultAsPaid(calculation_id, (pi.metadata && pi.metadata.selected_price) || null);
     }
 
+    if (!alreadyPaid) { queuePurchasePdf(pi); }
     // Generate only when there is no consultation yet: this call costs money.
     let consultationExists = false;
     try { consultationExists = Boolean(db.getConsultation(calculation_id)); } catch (_) {}
@@ -2457,6 +2463,7 @@ app.get('/health', function (req, res) {
     stripe:   stripeReady,
     openai:   openaiReady,
     database: dbReady,
+    pdfDelivery: Boolean(pdfQueue && process.env.SMTP_USER && process.env.SMTP_PASS && WEBHOOK_SECRET),
     keitaro:  keitaroReady,
     // Which build is actually answering. Render sets RENDER_GIT_COMMIT itself,
     // so this needs no configuration — and it is the only way to tell from
@@ -2536,9 +2543,8 @@ function _buildConsultBody(consultation, p1Name, p2Name) {
  * @param {string} calculationId
  * @returns {object}
  */
-function gateForEmail(consultation, calculationId) {
-  let owned = null;
-  try { owned = db.getSessionBlocks(calculationId); } catch (_) { owned = null; }
+function gateForEmail(consultation, calculationId, purchasedBlocks) {
+  const owned = purchasedBlocks === undefined ? db.getSessionBlocks(calculationId) : purchasedBlocks;
   const allowed = reportBlocks.sectionsFor(owned);
   const out = {};
   Object.keys(consultation || {}).forEach(function (k) {
@@ -2562,6 +2568,62 @@ function _createTransporter() {
 const DEFAULT_FROM_NAME = 'Quiz Test di Compatibilità dei Partner';
 const PLUS_FROM_NAME    = 'Lignaggio Plus';
 
+// Keep mail I/O off the payment path. A delivery problem must never fail a webhook.
+const guideDelivery = require('../services/guideDelivery');
+let pdfQueue = null;
+try {
+  if (process.env.PDF_DELIVERY_ENABLED !== 'false') {
+    pdfQueue = db.createPdfQueue(deliverPurchasePdf);
+    setInterval(flushPdfQueue, 30000).unref();
+  }
+} catch (_) { console.error('[guide-delivery] Outbox initialization failed'); }
+
+function flushPdfQueue() {
+  if (pdfQueue) pdfQueue.flush().catch(() => console.error('[guide-delivery] Outbox unavailable'));
+}
+
+function queuePurchasePdf(pi) {
+  if (!pdfQueue) return;
+  try {
+    if (pdfQueue.enqueue(pi) && !(pi.metadata || {}).calculation_id) setImmediate(flushPdfQueue);
+  } catch (_) { console.error('[guide-delivery] Could not enqueue paid order'); }
+}
+
+async function deliverPurchasePdf(job) {
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) throw new Error('SMTP not configured');
+  if (job.quiz !== 'couple') return sendEmail(await guideDelivery.guideMessage(job));
+
+  const row = db.getSession(job.id);
+  const result = db.getConsultation(job.id);
+  if (!row || row.payment_status !== 'paid' || !result) throw new Error('Report not ready');
+  const previous = db.getSessionEmail(job.id);
+  const blocks = reportBlocks.bundleFor(job.price);
+  const consultation = JSON.parse(result.consultation_json);
+  const data = {
+    partner1: {name: row.partner1_name, gender: row.partner1_gender, birthDate: row.partner1_birth},
+    partner2: {name: row.partner2_name, gender: row.partner2_gender, birthDate: row.partner2_birth},
+    compatibility: JSON.parse(row.compatibility_json || '{}'), consultation, blocks
+  };
+  let content;
+  try {
+    const file = await ensurePremiumPDF(job.id, data);
+    content = await require('fs').promises.readFile(file);
+    guideDelivery.checkPdf(content);
+  } catch (error) {
+    // Keep the existing result email available during a PDF renderer outage.
+    if (previous && !previous.thank_you_sent) {
+      await sendConsultationEmail(job.id, consultation, data, { email: job.email, blocks });
+    }
+    throw error;
+  }
+  const attachments = [{ filename: 'Compatibilita-di-coppia.pdf', content, contentType: 'application/pdf' }];
+  if (previous && previous.thank_you_sent) {
+    return sendEmail({ to: job.email, subject: 'La vostra lettura in PDF', attachments,
+      html: '<p>In allegato trovi il PDF con i capitoli del tuo piano.</p>' });
+  }
+  return sendConsultationEmail(job.id, consultation, data, { email: job.email, blocks, attachments });
+}
+
 async function sendEmail({ to, subject, html, attachments, fromName }) {
   if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
     console.warn('[email] SMTP_USER/SMTP_PASS not configured — email not sent to', to);
@@ -2581,10 +2643,9 @@ async function sendEmail({ to, subject, html, attachments, fromName }) {
   console.log('[email] Sent to', to, '—', subject);
 }
 
-async function sendConsultationEmail(calculationId, consultation, partnerData) {
+async function sendConsultationEmail(calculationId, consultation, partnerData, delivery) {
   const emailRow   = db.getSessionEmail(calculationId);
-  if (!emailRow || !emailRow.email) return;
-  if (emailRow.thank_you_sent) return;
+  if (!delivery && (!emailRow || !emailRow.email || emailRow.thank_you_sent)) return;
 
   const p1     = (partnerData && partnerData.partner1) || {};
   const p2     = (partnerData && partnerData.partner2) || {};
@@ -2595,7 +2656,7 @@ async function sendConsultationEmail(calculationId, consultation, partnerData) {
 
   const resultUrl = SITE_URL + '/result-unlocked.html?cid=' + encodeURIComponent(calculationId);
   const giftUrl   = SITE_URL + '/bonus.html?cid=' + encodeURIComponent(calculationId);
-  const bodyHtml  = _buildConsultBody(gateForEmail(consultation, calculationId), p1Name, p2Name);
+  const bodyHtml  = _buildConsultBody(gateForEmail(consultation, calculationId, delivery?.blocks), p1Name, p2Name);
   const bonusCode = db.getBonusCode(calculationId);
 
   // The gift lives on the site, not in this email: choosing a lens is the
@@ -2628,7 +2689,8 @@ async function sendConsultationEmail(calculationId, consultation, partnerData) {
       </div>
       <div style="background:#fff;padding:32px;border:1px solid #e5e7eb;border-top:0;border-radius:0 0 8px 8px">
         <p>Ciao <strong>${escapeHtml(p1Name)}</strong>,</p>
-        <p>La consulenza completa per <strong>${escapeHtml(p1Name)}</strong> e <strong>${escapeHtml(p2Name)}</strong> è stata generata.${score ? ' Score di compatibilità: <strong>' + score + '</strong>.' : ''}</p>
+        <p>La lettura per <strong>${escapeHtml(p1Name)}</strong> e <strong>${escapeHtml(p2Name)}</strong> è pronta.${score ? ' Indice di compatibilità: <strong>' + score + '</strong>.' : ''}</p>
+        ${delivery && delivery.attachments ? '<p>In allegato trovi il PDF con i capitoli del tuo piano.</p>' : ''}
         <hr style="border:0;border-top:1px solid #e5e7eb;margin:24px 0">
         ${bodyHtml}
         <hr style="border:0;border-top:1px solid #e5e7eb;margin:24px 0">
@@ -2651,11 +2713,12 @@ async function sendConsultationEmail(calculationId, consultation, partnerData) {
     </div>`;
 
   await sendEmail({
-    to:      emailRow.email,
+    to:      delivery ? delivery.email : emailRow.email,
+    attachments: delivery && delivery.attachments,
     subject: 'Quiz Test di Compatibilità dei Partner – La tua consulenza è pronta',
     html,
   });
-  db.markThankYouSent(calculationId);
+  try { db.markThankYouSent(calculationId); } catch (_) { console.error('[email] Cannot update receipt flag'); }
 }
 
 async function sendAbandonedCartEmail(calculationId, email, p1Name, p2Name) {

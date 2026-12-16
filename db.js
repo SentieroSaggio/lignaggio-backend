@@ -2279,6 +2279,7 @@ function deleteSession(id) {
 }
 
 module.exports = {
+  createPdfQueue: (deliver) => require('./services/guideDelivery').createQueue(db, deliver),
   claimTrialReminder,
   markTrialReminderSent,
   releaseTrialReminder,
